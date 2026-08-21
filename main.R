@@ -1,18 +1,18 @@
 library(INLA)
-# system see: https://www.r-inla.org/download-install
+# system see: https://www.r-inla.org/download
 library(dplyr)
 library(data.table)
 library(MCMCglmm)
 library(HDInterval)
 # ---- Data paths ----
 # File path to morphological phenotype data
-pheno_file <- "../QG_and_GP_sparrow_basics/data/AdultMorphology_20241117.csv"
+pheno_file <- "../data_gpwild/AdultMorphology_20241117.csv"
 # Check if file exist
 stopifnot(file.exists(pheno_file))
 
 # File paths to genomic data
 orig_geno_files <-
-  paste0("../QG_and_GP_sparrow_basics/data/",
+  paste0("../data_gpwild/",
          "combined_200k_70k_helgeland_south_corrected_snpfiltered_2024-02-05",
          c(".map", ".ped", ".fam", ".bim", ".bed"))
 # Check if files exist
@@ -25,7 +25,7 @@ for (file in orig_geno_files) {
 # https://www.cog-genomics.org/plink/1.9/
 # And make a path to the program file:
 get_plink_path <- function() {
-  "C:/Program Files/plink/plink.exe"
+  "C:/Program Files (x86)/plink/plink.exe"
 }
 # Check if program file exists
 stopifnot(file.exists(get_plink_path()))

@@ -69,57 +69,6 @@ do_qc <- function(fam_file,
   paste0(dir, "/", c("keep.txt", paste0("qc.", c("fam", "bim", "bed", "frq"))))
 }
 
-pheno_wrangle <- function(filepath,
-                          genotyped_inds,
-                          islands,
-                          y_col_name,
-                          testing = NULL) {
-  # Load data
-  dat <- fread(file = filepath, header = TRUE, data.table = FALSE) %>%
-    # Keep only the...
-    dplyr::filter(ringnr %in% genotyped_inds) %>% # genotyped individuals,
-    dplyr::filter(!is.na(get(y_col_name))) %>% # phenotyped individuals,
-    dplyr::filter(locality %in% islands) # and measurements in the system
-  # Merge Lurøy and Onøy
-  dat$first_locality <- ifelse(dat$first_locality %in% c(331, 332),
-                               33,
-                               dat$first_locality)
-
-  # Do some checks
-  stopifnot(all(dat$adult_sex %in% c(1, 2)))
-
-  # Create phenotype data frame, create factors where relevant
-  dat <- data.frame(ringnr = dat$ringnr,
-                    sex = factor(ifelse(dat$adult_sex == 1, "m", "f")),
-                    y = dat[, y_col_name],
-                    year = factor(dat$year),
-                    month = factor(dat$month),
-                    island = factor(dat$locality),
-                    hatch_year = factor(dat$hatch_year),
-                    first_island = factor(dat$first_locality),
-                    age = dat$year - dat$hatch_year,
-                    day_session = interaction(dat$ringnr,
-                                              dat$year,
-                                              dat$month,
-                                              dat$day,
-                                              drop = TRUE),
-                    id1 = match(dat$ringnr, unique(dat$ringnr)),
-                    id2 = match(dat$ringnr, unique(dat$ringnr)))
-
-  # If testing code, subset to only 100 observations
-  if (!is.null(testing)) {
-    s <- sort(sample(dim(dat)[1], testing))
-    while (any(summary(dat$island[s]) == 0)) {
-      s <- sample(dim(dat)[1], testing)
-    }
-    dat <- dat[s, ]
-    dat$id1 <- dat$id2 <- match(dat$ringnr, unique(dat$ringnr))
-  }
-
-  # Return data frame
-  dat
-}
-
 make_raw_grm <- function(analysis_inds,
                          bfile,
                          frq_file,
@@ -295,4 +244,150 @@ extract_stats <- function(post_sample) {
   hpd_lower <- hdi(post_sample)["lower"]
   hpd_upper <- hdi(post_sample)["upper"]
   lst(mean, mode, median, sd, var, hpd_lower, hpd_upper)
+}
+
+dispersal_wrangle <- function(filepath,
+                          genotyped_inds,
+                          islands,
+                          testing = NULL) {
+  # Load data
+  dat <- fread(file = filepath, header = TRUE, data.table = FALSE) %>%
+    # Keep only the...
+    dplyr::filter(ringnr %in% genotyped_inds) %>% # genotyped individuals,
+    dplyr::filter(locality %in% islands) %>%
+    dplyr::filter(first_locality %in% islands) # and measurements in the system
+  # Merge Lurøy and Onøy (This has no effect as no have 331 or 332)
+  dat$first_locality <- ifelse(dat$first_locality %in% c(331, 332),
+                               33,
+                               dat$first_locality)
+
+  # Do some checks
+  stopifnot(all(dat$adult_sex %in% c(1, 2)))
+
+  # Create phenotype data frame, create factors where relevant
+  dat <- data.frame(ringnr = dat$ringnr,
+                    sex = factor(ifelse(dat$adult_sex == 1, "m", "f")),
+                    y = ifelse(dat$locality == dat$first_locality, 0, 1),
+                    year = factor(dat$year),
+                    month = factor(dat$month),
+                    island = factor(dat$locality),
+                    hatch_year = factor(dat$hatch_year),
+                    first_island = factor(dat$first_locality),
+                    age = dat$year - dat$hatch_year,
+                    day_session = interaction(dat$ringnr,
+                                              dat$year,
+                                              dat$month,
+                                              dat$day,
+                                              drop = TRUE),
+                    id1 = match(dat$ringnr, unique(dat$ringnr)),
+                    id2 = match(dat$ringnr, unique(dat$ringnr)))
+
+  dat <- dat %>%
+    arrange(ringnr, year, month) %>%
+    distinct(ringnr, .keep_all = TRUE)
+
+  # Define which islands are of which type
+  inner <- c("20", "26", "27", "28", "38")
+  outer <- c("22", "23", "24")
+  other <- levels(dat$first_island)[!levels(dat$first_island) %in% c(inner, outer)]
+
+  # Set the island types, as these are the environmental variables we will use
+  dat <- dat %>%
+    mutate(
+      island_type = factor(
+        case_when(
+          island %in% inner ~ "inner",
+          island %in% outer ~ "outer",
+          .default = "other"
+        ),
+        levels = c("other", "outer", "inner")
+      )
+    )
+
+  dat <- dat %>%
+    mutate(
+      first_island_type = factor(
+        case_when(
+          first_island %in% inner ~ "inner",
+          first_island %in% outer ~ "outer",
+          .default = "other"
+        ),
+        levels = c("other", "outer", "inner")
+      )
+    )
+
+  if (!is.null(testing)) {
+    s <- sort(sample(dim(dat)[1], testing))
+    while (any(summary(dat$island_type[s]) == 0)) {
+      s <- sample(dim(dat)[1], testing)
+    }
+    dat <- dat[s, ]
+    dat$id1 <- dat$id2 <- match(dat$ringnr, unique(dat$ringnr))
+  }
+
+  # Return data frame
+  dat
+}
+
+run_binary_gp <- function(pheno_data,
+                   train_inds,
+                   test_inds, # The rest in analysis_inds are used for training
+                   inverse_relatedness_matrix = NULL,
+                   effects_vec,
+                   prior,
+                   verbose = TRUE,
+                   control.compute.config = TRUE
+) {
+
+  n_test <- length(test_inds)
+  n_train <- length(train_inds)
+  n <- n_test + n_train
+
+  inla_formula <- stats::reformulate(effects_vec, response = "y_na")
+
+  pheno_data$y_na <- pheno_data$y
+  pheno_data$y_na[pheno_data$ringnr %in% test_inds] <- NA
+
+  INLA::inla(inla_formula,
+             family = "binomial",
+             data = pheno_data,
+             verbose = verbose,
+             control.compute = list(config = control.compute.config)) %>%
+    INLA::inla.rerun() %>%
+    INLA::inla.rerun()
+}
+
+make_rspectra_grm <- function(grm_files,
+                              k,
+                              response,
+                              geno_set,
+                              scale_const = NULL) { # divisor used when building GRM, if known
+
+  # Since the GRM is just
+  id_file  <- paste0(grm_files, "/grm.rel.id")
+  bin_file <- paste0(grm_files, "/grm.rel.bin")
+  dir <- dirname(bin_file)
+
+  ids <- fread(id_file, header = FALSE)
+  n <- nrow(ids)
+
+  grm <- readBin(bin_file, what = "numeric", n = n * n, size = 8)
+  grm <- matrix(grm, nrow = n, ncol = n, byrow = TRUE)
+
+  eig <- RSpectra::eigs_sym(grm, k = k, which = "LA")
+
+  d <- sqrt(pmax(eig$values, 0))
+  if (!is.null(scale_const)) d <- d * sqrt(scale_const)
+
+  tmp.rspectra <- list(
+    d  = d,
+    u  = eig$vectors,
+    v  = NULL,
+    nu = k,
+    nv = k
+  )
+
+  out_file <- paste0(dir, "/tmp_rspectra_", response, "_", geno_set, ".rds")
+  saveRDS(tmp.rspectra, file = out_file)
+  out_file
 }

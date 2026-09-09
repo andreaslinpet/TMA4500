@@ -1,8 +1,11 @@
-# =============================================================================
-# Utility functions, written by Kenneth Aase
-# =============================================================================
+# =============================================================================================
+# Utility functions, written by Kenneth Aase edited and added to by Andreas Lindseth Pettersen
+# =============================================================================================
 
-# gets iid from .fam
+# ------------------------------------------
+# DATA QUALITY CONTROL
+# ------------------------------------------
+
 get_genotyped_inds <- function(fam_file,
                                sel = 2 # 1: fid; 2: iid
 )  {
@@ -68,6 +71,177 @@ do_qc <- function(fam_file,
   # Return path to new files if successful
   paste0(dir, "/", c("keep.txt", paste0("qc.", c("fam", "bim", "bed", "frq"))))
 }
+
+# ------------------------------------------
+# MODEL UTILITIES
+# ------------------------------------------
+
+make_prior <- function(pc_prec_upper_var,
+                       var_init,
+                       tau = 0.05,
+                       ...)
+{
+  # PC priors for random effects
+  hyperpar_var <- list(
+    prec = list(initial = log(1 / var_init),
+                prior = "pc.prec",
+                param = c(sqrt(pc_prec_upper_var), tau),
+                fixed = FALSE))
+
+  lst(hyperpar_var)
+}
+
+make_cv_test_sets <- function(analysis_inds,
+                              num_folds = 10)
+{
+  n <- length(analysis_inds)
+
+  # Split individuals into n folds
+  scrambled <- sample(n)
+  folds <- cut(seq_len(n), num_folds)
+  levels(folds) <- seq_len(num_folds)
+
+  # Create list of test individuals in each fold
+  lapply(1:num_folds, function(fo) {
+    x <- analysis_inds[sort(scrambled[folds == fo])]
+    attributes(x) <- list(fo = fo)
+    x
+  })
+}
+
+check_train_test <- function(pheno_data,
+                             train_inds,
+                             test_inds)
+{
+  if (class(train_inds) == "character") {
+    inds <- unique(pheno_data$ringnr)
+  }
+  else {
+    inds <- unique(pheno_data["ringnr"])
+  }
+  subset <- rje::is.subset(train_inds, inds) && rje::is.subset(test_inds, inds)
+  if (!length(test_inds) == 0) {
+    overlap <- length(intersect(train_inds, test_inds)) == 0
+    partition <- setequal(union(train_inds, test_inds), inds)
+  }
+  else {
+    overlap <- TRUE
+    partition <- setequal(train_inds, inds)
+  }
+
+  return(subset && overlap && partition)
+}
+
+# ------------------------------------------
+# MODEL EVALUATION
+# ------------------------------------------
+
+extract_stats <- function(post_sample) {
+  mean <- mean(post_sample)
+  sd <- sd(post_sample)
+  var <- var(post_sample)
+  mode <- suppressWarnings(MCMCglmm::posterior.mode(post_sample))
+  median <- median(post_sample)
+  hpd_lower <- hdi(post_sample)["lower"]
+  hpd_upper <- hdi(post_sample)["upper"]
+  lst(mean, mode, median, sd, var, hpd_lower, hpd_upper)
+}
+
+inla_posterior_variances <- function(prec_marginal) {
+  sigma_marg <- INLA::inla.tmarginal(function(x) 1 / x, prec_marginal)
+  INLA::inla.zmarginal(sigma_marg, silent = TRUE)
+}
+
+# ------------------------------------------
+# DATA SET PREPARATION
+# ------------------------------------------
+
+dispersal_wrangle <- function(filepath,
+                              genotyped_inds,
+                              islands,
+                              testing = NULL) {
+  # Load data
+  dat <- fread(file = filepath, header = TRUE, data.table = FALSE) %>%
+    # Keep only the...
+    dplyr::filter(ringnr %in% genotyped_inds) %>% # genotyped individuals,
+    dplyr::filter(locality %in% islands) %>%
+    dplyr::filter(first_locality %in% islands) # and measurements in the system
+  # Merge Lurøy and Onøy (This has no effect as no have 331 or 332)
+  dat$first_locality <- ifelse(dat$first_locality %in% c(331, 332),
+                               33,
+                               dat$first_locality)
+
+  # Do some checks
+  stopifnot(all(dat$adult_sex %in% c(1, 2)))
+
+  # Create phenotype data frame, create factors where relevant
+  dat <- data.frame(ringnr = dat$ringnr,
+                    sex = factor(ifelse(dat$adult_sex == 1, "m", "f")),
+                    y = ifelse(dat$locality == dat$first_locality, 0, 1),
+                    year = factor(dat$year),
+                    month = factor(dat$month),
+                    island = factor(dat$locality),
+                    hatch_year = factor(dat$hatch_year),
+                    first_island = factor(dat$first_locality),
+                    age = dat$year - dat$hatch_year,
+                    day_session = interaction(dat$ringnr,
+                                              dat$year,
+                                              dat$month,
+                                              dat$day,
+                                              drop = TRUE),
+                    id1 = match(dat$ringnr, unique(dat$ringnr)),
+                    id2 = match(dat$ringnr, unique(dat$ringnr)))
+
+  dat <- dat %>%
+    arrange(ringnr, year, month) %>%
+    distinct(ringnr, .keep_all = TRUE)
+
+  # Define which islands are of which type
+  inner <- c("20", "26", "27", "28", "38")
+  outer <- c("22", "23", "24")
+  other <- levels(dat$first_island)[!levels(dat$first_island) %in% c(inner, outer)]
+
+  # Set the island types, as these are the environmental variables we will use
+  dat <- dat %>%
+    mutate(
+      island_type = factor(
+        case_when(
+          island %in% inner ~ "inner",
+          island %in% outer ~ "outer",
+          .default = "other"
+        ),
+        levels = c("other", "outer", "inner")
+      )
+    )
+
+  dat <- dat %>%
+    mutate(
+      first_island_type = factor(
+        case_when(
+          first_island %in% inner ~ "inner",
+          first_island %in% outer ~ "outer",
+          .default = "other"
+        ),
+        levels = c("other", "outer", "inner")
+      )
+    )
+
+  if (!is.null(testing)) {
+    s <- sort(sample(dim(dat)[1], testing))
+    while (any(summary(dat$island_type[s]) == 0)) {
+      s <- sample(dim(dat)[1], testing)
+    }
+    dat <- dat[s, ]
+    dat$id1 <- dat$id2 <- match(dat$ringnr, unique(dat$ringnr))
+  }
+
+  # Return data frame
+  dat
+}
+
+# ------------------------------------------
+# GENOMIC ANIMAL MODEL (GAM)
+# ------------------------------------------
 
 make_raw_grm <- function(analysis_inds,
                          bfile,
@@ -169,48 +343,17 @@ compute_grm_obj <- function(frq_file,
   lst(grm = vr_grm, inv_grm = solve(vr_grm), add_val)
 }
 
-make_prior <- function(pc_prec_upper_var,
-                       var_init,
-                       tau = 0.05,
-                       ...) {
-
-  # PC priors for random effects
-  hyperpar_var <- list(
-    prec = list(initial = log(1 / var_init),
-                prior = "pc.prec",
-                param = c(sqrt(pc_prec_upper_var), tau),
-                fixed = FALSE))
-
-  lst(hyperpar_var)
-}
-
-make_cv_test_sets <- function(analysis_inds,
-                              num_folds = 10) {
-  n <- length(analysis_inds)
-
-  # Split individuals into n folds
-  scrambled <- sample(n)
-  folds <- cut(seq_len(n), num_folds)
-  levels(folds) <- seq_len(num_folds)
-
-  # Create list of test individuals in each fold
-  lapply(1:num_folds, function(fo) {
-    x <- analysis_inds[sort(scrambled[folds == fo])]
-    attributes(x) <- list(fo = fo)
-    x
-  })
-}
-
-run_gp <- function(pheno_data,
+run_gam_gp <- function(pheno_data,
                    train_inds,
-                   test_inds, # The rest in analysis_inds are used for training
+                   test_inds,
+                   binary = FALSE,
                    inverse_relatedness_matrix = NULL,
                    effects_vec,
-                   prior,
+                   prior = NULL,
                    verbose = TRUE,
-                   control.compute.config = TRUE
-) {
-
+                   control.compute.config = TRUE)
+{
+  stopifnot("Train-test indices check"= check_train_test(pheno_data, train_inds, test_inds))
   n_test <- length(test_inds)
   n_train <- length(train_inds)
   n <- n_test + n_train
@@ -220,143 +363,38 @@ run_gp <- function(pheno_data,
   pheno_data$y_na <- pheno_data$y
   pheno_data$y_na[pheno_data$ringnr %in% test_inds] <- NA
 
-  INLA::inla(inla_formula,
-             family = "gaussian",
-             data = pheno_data,
-             verbose = verbose,
-             control.compute = list(config = control.compute.config),
-             control.family = list(hyper = prior$hyperpar_var)) %>%
-    INLA::inla.rerun() %>%
-    INLA::inla.rerun()
-}
-
-inla_posterior_variances <- function(prec_marginal) {
-  sigma_marg <- INLA::inla.tmarginal(function(x) 1 / x, prec_marginal)
-  INLA::inla.zmarginal(sigma_marg, silent = TRUE)
-}
-
-extract_stats <- function(post_sample) {
-  mean <- mean(post_sample)
-  sd <- sd(post_sample)
-  var <- var(post_sample)
-  mode <- suppressWarnings(MCMCglmm::posterior.mode(post_sample))
-  median <- median(post_sample)
-  hpd_lower <- hdi(post_sample)["lower"]
-  hpd_upper <- hdi(post_sample)["upper"]
-  lst(mean, mode, median, sd, var, hpd_lower, hpd_upper)
-}
-
-dispersal_wrangle <- function(filepath,
-                          genotyped_inds,
-                          islands,
-                          testing = NULL) {
-  # Load data
-  dat <- fread(file = filepath, header = TRUE, data.table = FALSE) %>%
-    # Keep only the...
-    dplyr::filter(ringnr %in% genotyped_inds) %>% # genotyped individuals,
-    dplyr::filter(locality %in% islands) %>%
-    dplyr::filter(first_locality %in% islands) # and measurements in the system
-  # Merge Lurøy and Onøy (This has no effect as no have 331 or 332)
-  dat$first_locality <- ifelse(dat$first_locality %in% c(331, 332),
-                               33,
-                               dat$first_locality)
-
-  # Do some checks
-  stopifnot(all(dat$adult_sex %in% c(1, 2)))
-
-  # Create phenotype data frame, create factors where relevant
-  dat <- data.frame(ringnr = dat$ringnr,
-                    sex = factor(ifelse(dat$adult_sex == 1, "m", "f")),
-                    y = ifelse(dat$locality == dat$first_locality, 0, 1),
-                    year = factor(dat$year),
-                    month = factor(dat$month),
-                    island = factor(dat$locality),
-                    hatch_year = factor(dat$hatch_year),
-                    first_island = factor(dat$first_locality),
-                    age = dat$year - dat$hatch_year,
-                    day_session = interaction(dat$ringnr,
-                                              dat$year,
-                                              dat$month,
-                                              dat$day,
-                                              drop = TRUE),
-                    id1 = match(dat$ringnr, unique(dat$ringnr)),
-                    id2 = match(dat$ringnr, unique(dat$ringnr)))
-
-  dat <- dat %>%
-    arrange(ringnr, year, month) %>%
-    distinct(ringnr, .keep_all = TRUE)
-
-  # Define which islands are of which type
-  inner <- c("20", "26", "27", "28", "38")
-  outer <- c("22", "23", "24")
-  other <- levels(dat$first_island)[!levels(dat$first_island) %in% c(inner, outer)]
-
-  # Set the island types, as these are the environmental variables we will use
-  dat <- dat %>%
-    mutate(
-      island_type = factor(
-        case_when(
-          island %in% inner ~ "inner",
-          island %in% outer ~ "outer",
-          .default = "other"
-        ),
-        levels = c("other", "outer", "inner")
-      )
-    )
-
-  dat <- dat %>%
-    mutate(
-      first_island_type = factor(
-        case_when(
-          first_island %in% inner ~ "inner",
-          first_island %in% outer ~ "outer",
-          .default = "other"
-        ),
-        levels = c("other", "outer", "inner")
-      )
-    )
-
-  if (!is.null(testing)) {
-    s <- sort(sample(dim(dat)[1], testing))
-    while (any(summary(dat$island_type[s]) == 0)) {
-      s <- sample(dim(dat)[1], testing)
+  # Let's explain this quickly:
+  # 1. This fits a linear (gaussian error) inla model
+  # 2. control.compute.config = TRUE will store the latent field for post-run sampling
+  # 3. control.family is set for the residual term automatically included as family = "gaussian"
+  if (!binary) {
+    if (is.null(prior)) {
+      stop("Provide prior for error term")
     }
-    dat <- dat[s, ]
-    dat$id1 <- dat$id2 <- match(dat$ringnr, unique(dat$ringnr))
+    res <- INLA::inla(inla_formula,
+               family = "gaussian",
+               data = pheno_data,
+               verbose = verbose,
+               control.compute = list(config = control.compute.config),
+               control.family = list(hyper = prior$hyperpar_var))
   }
-
-  # Return data frame
-  dat
-}
-
-run_binary_gp <- function(pheno_data,
-                   train_inds,
-                   test_inds, # The rest in analysis_inds are used for training
-                   inverse_relatedness_matrix = NULL,
-                   effects_vec,
-                   prior,
-                   verbose = TRUE,
-                   control.compute.config = TRUE
-) {
-
-  n_test <- length(test_inds)
-  n_train <- length(train_inds)
-  n <- n_test + n_train
-
-  inla_formula <- stats::reformulate(effects_vec, response = "y_na")
-
-  pheno_data$y_na <- pheno_data$y
-  pheno_data$y_na[pheno_data$ringnr %in% test_inds] <- NA
-
-  INLA::inla(inla_formula,
-             family = "binomial",
-             data = pheno_data,
-             verbose = verbose,
-             control.compute = list(config = control.compute.config)) %>%
+  else {
+    res <- INLA::inla(inla_formula,
+               family = "binomial",
+               data = pheno_data,
+               verbose = verbose,
+               control.compute = list(config = control.compute.config))
+  }
+  res %>%
     INLA::inla.rerun() %>%
     INLA::inla.rerun()
 }
 
+# ------------------------------------------------------------------------
+# BAYESIAN PRINCIPAL COMPONENT RIDGE REGRESSION (BPCRR) MODEL
+# ------------------------------------------------------------------------
+
+# Using the GRM files from GAM modeling allows for quick svd decomposition
 make_rspectra_grm <- function(grm_files,
                               k,
                               response,
@@ -391,3 +429,142 @@ make_rspectra_grm <- function(grm_files,
   saveRDS(tmp.rspectra, file = out_file)
   out_file
 }
+
+run_bpcrr_gp <- function(pheno_data,
+                         train_inds,
+                         test_inds,
+                         binary = FALSE,
+                         pc_data = NULL,
+                         n_pc = 100,
+                         effects_vec = NULL,
+                         prior = NULL,
+                         interact = FALSE,
+                         verbose = TRUE,
+                         control.compute.config = TRUE)
+{
+  stopifnot("Train-test indices check"= check_train_test(pheno_data, train_inds, test_inds))
+
+  XX <- pc_data$u[, 1:n_pc, drop = FALSE] %*% diag(pc_data$d[1:n_pc], nrow = n_pc)
+  XX <- XX * (1 / sqrt(var(XX[, 1])))
+  rownames(XX) <- pc_data$ringnr
+
+  PCvar <- colVars(XX)
+  tot_PCvar <- sum(PCvar)
+  varG <- 1 # Prior genetic variance scaling parameter
+  u.prior.var <- varG / tot_PCvar
+
+  pheno_data$y_na <- pheno_data$y
+  pheno_data$y_na[pheno_data$ringnr %in% test_inds] <- NA
+
+  z_term <- paste0(
+    "f(id1, model = \"z\", Z = XX, hyper = list(prec = list(initial = ",
+    log(1 / u.prior.var),
+    ", fixed = TRUE)))"
+  )
+
+  if (interact) {
+    # Set the reference island type and do some feature engineering to treat this as a reference
+    ref_island <- levels(pheno_data$island_type)[1]
+    is_ref <- pheno_data$island_type == ref_island
+
+    # reference island type rows get NA -> no interaction contribution at all
+    pheno_data$id2[is_ref] <- NA
+
+    # group only defined over the two non-reference levels
+    pheno_data$island_group <- NA_real_
+    pheno_data$island_group[!is_ref] <- as.numeric(droplevels(pheno_data$island_type[!is_ref]))
+
+    # The prior variance should be adjusted
+    int_term <- paste0("f(id2, model = \"z\", Z = XX, hyper = list( ",
+                       "prec = list(initial = ", log(1 / u.prior.var), ", fixed = TRUE)",
+                       "), group = as.numeric(island_group), control.group = list(model = \"iid\"))"
+    )
+    full_effects <- c(
+      effects_vec,
+      z_term,
+      int_term
+    )
+  }
+  else {
+    full_effects <- c(
+      effects_vec,
+      z_term
+    )
+  }
+
+  inla_formula <- stats::reformulate(full_effects, response = "y_na")
+
+  if (!binary) {
+    if (is.null(prior)) {
+      stop("Provide prior for error term")
+    }
+
+    res <- INLA::inla(
+      formula = inla_formula,
+      family = "gaussian",
+      data = pheno_data,
+      verbose = verbose,
+      control.compute = list(config = control.compute.config),
+      control.family = list(hyper = prior$hyperpar_var)
+    )
+  } else {
+    res <- INLA::inla(
+      formula = inla_formula,
+      family = "binomial",
+      data = pheno_data,
+      verbose = verbose,
+      control.compute = list(config = control.compute.config),
+      control.predictor = list(compute = TRUE, link = 1),
+    )
+  }
+  res %>%
+    INLA::inla.rerun() %>%
+    INLA::inla.rerun()
+}
+
+# ------------------------------------------------------------------------
+# MARKER BASED REGRESSION MODEL (BayesR)
+# ------------------------------------------------------------------------
+
+make_snp_bed <- function(analysis_inds,
+                         bfile,
+                         frq_file,
+                         ncores,
+                         mem,
+                         genorate_ind,
+                         genorate_snp,
+                         maf,
+                         response,
+                         geno_set) {
+
+  dir <- paste0("../data_gpwild/snp_", response, "_", geno_set)
+  dir.create(dir, showWarnings = FALSE)
+
+  fam <- fread(file = paste0(bfile, ".fam"), header = FALSE)
+  write.table(fam[fam$V1 %in% analysis_inds, ],
+              file = paste0(dir, "/keep.txt"),
+              quote = FALSE, row.names = FALSE, col.names = FALSE)
+
+  exit_code <- system2(get_plink_path(),
+                       paste0("--bfile ", bfile, " ",
+                              "--maf ", maf, " ",
+                              "--keep ", dir, "/keep.txt ",
+                              "--geno ", genorate_snp, " ",
+                              "--mind ", genorate_ind, " ",
+                              "--chr-set 32 ",
+                              "--memory ", mem, " ",
+                              "--read-freq ", frq_file, " ",
+                              "--make-bed ",             # <- filtered bed/bim/fam, not a raw matrix
+                              "--threads ", ncores, " ",
+                              "--out ", dir, "/snps"))
+
+  if (exit_code != 0) stop("Error in plink")
+
+  paste0(dir, "/snps") # bfile prefix, ready for hibayes::read_plink
+}
+
+load_snp_geno <- function(bfile_filtered, ncores = 8) {
+  bin <- read_plink(bfile_filtered, threads = ncores) # impute = TRUE by default
+  bin  # list: $geno (big.matrix), $fam, $map
+}
+

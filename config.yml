@@ -1,0 +1,34 @@
+size: 500
+npcs: 150
+seed: 2
+threads: 8
+plink_path: "C:/Program Files (x86)/plink/plink.exe"
+data_path: "../data_gpwild"
+prior_heritability: 0.2
+prior_gxe_heritability: 0.05
+
+mode: "traintest"
+
+models:
+  bpcrr_linear: 0
+  bpcrr_binary: 1
+  bpcrr_interact: 1
+  gam_linear: 0
+  gam_binary: 1
+  gam_interact: 1
+
+evaluate: false
+k_folds: 10
+verbose: true
+
+parallel:
+  workers: 4
+  threads_per_model: 2
+
+simulate: true
+
+sim:
+  binary: true
+  shares: {add: 0.5, gxe: 0.25, env: 0}
+  prop_causal: 0.1
+  prop_gxe: 0.5

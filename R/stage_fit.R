@@ -27,7 +27,7 @@ stage_fit <- function(state, config)
     threads = threads,
     evaluate = isTRUE(config$evaluate),
     truth = if (isTRUE(config$simulate)) data.frame(id = state$dispersal_data$ringnr,
-                        add = state$effects$g_additive, gxe = state$effects$g_gxe) else NULL,
+                                                    add = state$effects$g_additive, gxe = state$effects$g_gxe) else NULL,
     future.seed = TRUE,
     future.scheduling = Inf,
     future.packages = c("INLA", "PRROC")
@@ -74,7 +74,7 @@ build_model <- function(spec, state, config)
 
   extra <- character(0)
   if (isFALSE(config$simulate)) {
-    assign("hyper_hatch", priors$hatch, envir = terms$env)
+    assign("hyper_hatch", priors$hatch_year, envir = terms$env)
     extra <- 'f(hatch_year, model = "iid", hyper = hyper_hatch)'
   }
 
@@ -83,7 +83,7 @@ build_model <- function(spec, state, config)
 
   list(name = spec$name,
        spec = spec,
-       comps = md$components,
+       comps = spec_components(spec, md),
        formula = formula,
        data = data,
        args = inla_args(spec, priors, config))
@@ -123,7 +123,7 @@ make_bpcrr_prior <- function(type, V, upper, tot_PCvar, tau = 0.05, fold = 4)
 
 genetic_terms <- function(spec, data, md, priors)
 {
-  comps <- if (isTRUE(spec$interact)) md$components else "main"
+  comps <- spec_components(spec, md)
   env   <- new.env(parent = globalenv())
 
   # GxE components use a shared "gxe" entry if no other is given
@@ -270,8 +270,7 @@ evaluate_fit <- function(fit, m, sp, nsamples = 500, truth = NULL)
 {
   d     <- m$data
   env   <- d$first_island_type;  stopifnot(is.factor(env))
-  comps <- if (m$spec$interact) m$comps else "main"
-  nonref <- levels(env)[-1]
+  comps <- m$comps   # "main" only for models without GxE, see spec_components()
 
   pred <- data.frame(model = m$name, split = sp$id, id = d$ringnr,
                      set = ifelse(d$ringnr %in% sp$test, "test", "train"),
@@ -279,15 +278,18 @@ evaluate_fit <- function(fit, m, sp, nsamples = 500, truth = NULL)
                      fitted = fit$summary.fitted.values$mean,
                      ebv_main = component_effects("main", fit, d)$mean)
 
-    for (e in nonref) pred[[paste0("gxe_", e)]] <- NA_real_
+  # One GxE column per environment (NA where a model has no such term), so that
+  # all models share the same columns when rbind-ed, also when the redundant
+  # model adds a term for the reference environment
+  gxe_cols <- paste0("gxe_", levels(env))
+  for (col in gxe_cols) pred[[col]] <- NA_real_
   for (e in setdiff(comps, "main")) {
     g <- component_effects(e, fit, d)
     if (nrow(g) > 0) {
       pred[match(g$id, d$ringnr), paste0("gxe_", e)] <- g$mean
     }
   }
-  pred$ebv_total <- pred$ebv_main +
-    rowSums(pred[paste0("gxe_", nonref)], na.rm = TRUE)
+  pred$ebv_total <- pred$ebv_main + rowSums(pred[gxe_cols], na.rm = TRUE)
 
   # True simulated effects (only when truth is supplied)
   if (!is.null(truth)) {
@@ -295,7 +297,7 @@ evaluate_fit <- function(fit, m, sp, nsamples = 500, truth = NULL)
     pred$true_main  <- tr$add
     pred$true_gxe   <- tr$gxe
     pred$true_total <- tr$add + tr$gxe
-    gxe_cols <- paste0("gxe_", nonref)
+    # Each bird has at most one GxE-term (its own environment's)
     pred$est_gxe <- ifelse(rowSums(!is.na(pred[gxe_cols])) > 0,
                            rowSums(pred[gxe_cols], na.rm = TRUE), NA_real_)
   }

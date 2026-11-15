@@ -22,7 +22,7 @@ source("R/stage_prep.R")
 source("R/stage_sim.R")
 source("R/utils.R")
 
-config <- resolve_config("config.yml")
+config <- read_yaml("config.yml")
 DATA_PATH <- config$data_path
 
 state <- run_pipeline(config)

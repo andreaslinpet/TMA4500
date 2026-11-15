@@ -306,8 +306,8 @@ validate_config <- function(config, specs)
     chk(num(b$npcs) && b$npcs >= 1, "bpcrr_spec$npcs must be a positive number")
     chk(is.null(config$size) || b$npcs < config$size,
         "bpcrr_spec$npcs must be smaller than size")
-    chk(b$bpcrr_prior %in% BPCRR_PRIORS,
-        paste0("bpcrr_spec$bpcrr_prior must be one of: ", paste(BPCRR_PRIORS, collapse = ", ")))
+    chk(b$prior %in% BPCRR_PRIORS,
+        paste0("bpcrr_spec$prior must be one of: ", paste(BPCRR_PRIORS, collapse = ", ")))
   }
   if (spec_uses(specs, "gam")) {
     g <- config$gam_spec

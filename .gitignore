@@ -2,6 +2,6 @@
 .Rhistory
 .RData
 .Ruserdata
-.Rmd
+*.Rmd
 results/
 old-code/

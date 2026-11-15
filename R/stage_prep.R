@@ -2,18 +2,22 @@
 # Functions for preparation of dispersal data
 # ======================================================
 
-# Grid of different models and variants of these models (8 in total)
-METHODS  <- c("bpcrr", "gam")
-VARIANTS <- list(
-  linear          = list(family = "gaussian", interact = FALSE),
-  linear_interact = list(family = "gaussian", interact = TRUE),
-  binary          = list(family = "binomial", interact = FALSE),
-  interact        = list(family = "binomial", interact = TRUE)
-)
+# The four models that can be switched on in config$models: each method with
+# and without GxE-terms (bpcrr, bpcrr_interact, gam, gam_interact).
+# Family (gaussian/binomial) and the redundant GAM variant are not part of the
+# grid, they follow from the config in make_spec_grid().
+METHODS <- c("bpcrr", "gam")
+SIM_SCENARIOS <- c("model", "model_inverse", "equal_variance", "mean_shift", "scale_only")
+BPCRR_PRIORS  <- c("fixed", "gamma", "pc", "vague")
 
 # Functions for the 5 first stages
 stage_setup <- function(state, config)
 {
+  # Decide which models to fit (family and variants follow from the config)
+  # and fail early if the config is inconsistent
+  state$specs <- make_spec_grid(config)
+  validate_config(config, state$specs)
+
   data_path <- config$data_path
   state$pheno_file <- file.path(data_path, "dispdata_all_fraMathilde_20251024_fix_withFROH_new_order.csv")
   state$orig_geno_files <- paste0(
@@ -26,18 +30,16 @@ stage_setup <- function(state, config)
   stopifnot(file.exists(state$pheno_file))
   stopifnot(all(file.exists(state$orig_geno_files)))
 
-  # One sub-folder per run, tagged with parameters + a timestamp
-  state$run_id <- sprintf("size%s_pcs%d_seed%d_%s",
-                          ifelse(is.null(config$size), "ALL", config$size),
-                          config$npcs, config$seed, format(Sys.time(), "%Y%m%d_%H%M%S"))
+  # One sub-folder per run, tagged with what distinguishes the run + a timestamp
+  state$run_id <- make_run_id(config, state$specs)
   state$results_dir <- file.path("results", state$run_id)
   dir.create(state$results_dir, recursive = TRUE, showWarnings = FALSE)
   cat(sprintf("Results will be saved to: %s\n", state$results_dir))
 
-  # Save the config so all hyper-parameters are stored
-  saveRDS(list(config = config, run_id = state$run_id, timestamp = Sys.time()),
+  # Save the config and the resulting model specs so all hyper-parameters are stored
+  saveRDS(list(config = config, specs = state$specs,
+               run_id = state$run_id, timestamp = Sys.time()),
           file.path(state$results_dir, "metadata.rds"))
-  state$specs <- make_spec_grid(config)
   state
 }
 
@@ -119,9 +121,11 @@ stage_grm <- function(state, config)
                              pheno_data = state$dispersal_data,
                              id_col = 1)
 
-  # Compute PC data based on the GRM
-  pc_data <- make_rspectra_grm(grm_files = file.path(state$data_path, "grm_dispersal_helgeland"),
-                               k = config$npcs)
+  # Compute PC data based on the GRM (only needed by the BPCRR models)
+  pc_data <- if (spec_uses(state$specs, "bpcrr")) {
+    make_rspectra_grm(grm_files = file.path(state$data_path, "grm_dispersal_helgeland"),
+                      k = config$bpcrr_spec$npcs)
+  } else NULL
 
   # Phenotype rows must follow the GRM column order
   ord <- match(colnames(grm_obj$grm), state$dispersal_data$idx)
@@ -193,33 +197,131 @@ dispersal_wrangle <- function(filepath,
   dat
 }
 
+# Binary (binomial) models are fitted to real data, and to simulated data only
+# if the simulation produces a binary response. Otherwise the models are gaussian.
+is_binary_run <- function(config)
+{
+  !isTRUE(config$simulate) || isTRUE(config$sim$binary)
+}
+
+# Does any of the specs use the given method ("gam" or "bpcrr")?
+spec_uses <- function(specs, method)
+{
+  any(vapply(specs, function(s) s$method == method, logical(1)))
+}
+
+# Genetic components (index columns / random effects) a model contains:
+# "main" only, main + non-reference environments, or main + all environments
+spec_components <- function(spec, md)
+{
+  if (!isTRUE(spec$interact)) return("main")
+  if (isTRUE(spec$redundant)) {
+    stopifnot("Redundant components missing, see prepare_gam_data()" =
+                !is.null(md$components_redundant))
+    return(md$components_redundant)
+  }
+  md$components
+}
+
 make_spec_grid <- function(config)
 {
-  # Make a grid for relevant configuration parameters for the different models
-  grid <- expand.grid(method = METHODS, variant = names(VARIANTS),
+  # The four selectable models (names are the keys of config$models)
+  grid <- expand.grid(method = METHODS, interact = c(FALSE, TRUE),
                       stringsAsFactors = FALSE)
-  grid$name <- paste(grid$method, grid$variant, sep = "_")
+  grid$key <- ifelse(grid$interact, paste0(grid$method, "_interact"), grid$method)
 
   flags   <- vapply(config$models, function(x) isTRUE(as.numeric(x) == 1), logical(1))
-  unknown <- setdiff(names(flags), grid$name)
+  unknown <- setdiff(names(flags), grid$key)
   if (length(unknown) > 0) {
     stop("Unknown model(s) in config$models: ", paste(unknown, collapse = ", "),
-         ". Valid names: ", paste(grid$name, collapse = ", "))
+         ". Valid names: ", paste(grid$key, collapse = ", "))
   }
 
   on <- names(flags)[flags]
   stopifnot("No models switched on in config$models" = length(on) > 0)
 
-  chosen <- grid[match(on, grid$name), ]          # keeps config order
+  # Family is shared by all models in a run
+  family <- if (is_binary_run(config)) "binomial" else "gaussian"
+
+  # Redundant (GxE-term for every environment) only applies to the GAM with GxE
+  redundant <- isTRUE(config$gam_spec$redundant)
+  if (redundant && !("gam_interact" %in% on)) {
+    warning("config$gam_spec$redundant is TRUE, but gam_interact is not switched on. ",
+            "The setting has no effect.")
+  }
+
+  chosen <- grid[match(on, grid$key), ]          # keeps config order
   specs  <- lapply(seq_len(nrow(chosen)), function(i) {
-    v <- VARIANTS[[chosen$variant[i]]]
-    list(name     = chosen$name[i],
-         method   = chosen$method[i],
-         variant  = chosen$variant[i],
-         family   = v$family,
-         interact = v$interact)
+    red <- redundant && chosen$method[i] == "gam" && chosen$interact[i]
+    list(name      = if (red) paste0(chosen$key[i], "_red") else chosen$key[i],
+         method    = chosen$method[i],
+         family    = family,
+         interact  = chosen$interact[i],
+         redundant = red)
   })
-  setNames(specs, chosen$name)
+  setNames(specs, vapply(specs, function(s) s$name, character(1)))
+}
+
+make_run_id <- function(config, specs)
+{
+  # Name of the result folder. Contains what typically differs between runs:
+  # an optional user tag, the data (real or simulation scenario), whether the
+  # redundant GAM is used, mode, size and seed. Everything else is in metadata.rds.
+  data_tag <- if (isTRUE(config$simulate)) {
+    paste(c("sim", gsub("_", "-", config$sim$scenario),
+            if (isTRUE(config$sim$binary)) "bin"), collapse = "-")
+  } else "real"
+  redundant <- any(vapply(specs, function(s) isTRUE(s$redundant), logical(1)))
+
+  parts <- c(data_tag,
+             if (redundant) "red",
+             config$mode,
+             paste0("n", config$size %||% "all"),
+             paste0("seed", config$seed),
+             format(Sys.time(), "%Y%m%d_%H%M%S"))
+  gsub("[^A-Za-z0-9_.-]+", "-", paste(parts, collapse = "_"))
+}
+
+validate_config <- function(config, specs)
+{
+  # Fail early (before any plink call) if the config is inconsistent
+  chk <- function(ok, msg) if (!isTRUE(ok)) stop("config: ", msg, call. = FALSE)
+  num <- function(x) is.numeric(x) && length(x) == 1 && is.finite(x)
+  prob <- function(x) num(x) && x > 0 && x < 1
+
+  chk(config$mode %in% c("inference", "traintest", "cv"),
+      "mode must be 'inference', 'traintest' or 'cv'")
+  chk(is.null(config$size) || (num(config$size) && config$size > 1),
+      "size must be null or a number > 1")
+  chk(prob(config$prior_heritability), "prior_heritability must be in (0, 1)")
+  chk(prob(config$prior_gxe_heritability), "prior_gxe_heritability must be in (0, 1)")
+  if (isTRUE(config$simulate)) {
+    chk(config$sim$scenario %in% SIM_SCENARIOS,
+        paste0("sim$scenario must be one of: ", paste(SIM_SCENARIOS, collapse = ", ")))
+  }
+
+  if (spec_uses(specs, "bpcrr")) {
+    b <- config$bpcrr_spec
+    chk(!is.null(b), "bpcrr_spec is missing (needed by the bpcrr models)")
+    chk(num(b$npcs) && b$npcs >= 1, "bpcrr_spec$npcs must be a positive number")
+    chk(is.null(config$size) || b$npcs < config$size,
+        "bpcrr_spec$npcs must be smaller than size")
+    chk(b$bpcrr_prior %in% BPCRR_PRIORS,
+        paste0("bpcrr_spec$bpcrr_prior must be one of: ", paste(BPCRR_PRIORS, collapse = ", ")))
+  }
+  if (spec_uses(specs, "gam")) {
+    g <- config$gam_spec
+    chk(!is.null(g), "gam_spec is missing (needed by the gam models)")
+    chk(num(g$upper) && g$upper > 0, "gam_spec$upper must be a positive number")
+    chk(is.logical(g$redundant) && length(g$redundant) == 1 && !is.na(g$redundant),
+        "gam_spec$redundant must be true or false")
+  }
+
+  p <- config$parallel
+  if (!is.null(p) && length(specs) > 1 && p$workers * p$threads_per_model > config$threads) {
+    warning("parallel$workers * parallel$threads_per_model exceeds threads")
+  }
+  invisible(TRUE)
 }
 
 # ====================================================

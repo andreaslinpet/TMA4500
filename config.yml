@@ -21,13 +21,15 @@ prior_gxe_heritability: 0.1 # \tilde{V}_{GxE} in thesis
 
 # BPCRR specifications
 # ----------------------------------------------------------
-npcs: 150            # Number of PCs to use
-bpcrr_prior: "gamma" # "fixed", "gamma", "pc", "vague", see stage_fit.R
+bpccr_spec:
+  npcs: 150      # Number of PCs to use
+  prior: "gamma" # "fixed", "gamma", "pc", "vague", see stage_fit.R
 
 # GAM specifications
 # ----------------------------------------------------------
-redundant: false # Whether to include GxE-term for all environments
-upper: 2         # Coefficient for 95th percentile of PC prior
+gam_spec:
+  redundant: false # Whether to include GxE-term for all environments
+  upper: 2         # Coefficient for 95th percentile of PC prior
 
 # Thread and parallel configuration
 # ----------------------------------------------------------

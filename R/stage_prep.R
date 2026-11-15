@@ -2,32 +2,145 @@
 # Functions for preparation of dispersal data
 # ======================================================
 
+# Grid of different models and variants of these models (8 in total)
 METHODS  <- c("bpcrr", "gam")
 VARIANTS <- list(
-  linear   = list(family = "gaussian", interact = FALSE),
-  binary   = list(family = "binomial", interact = FALSE),
-  interact = list(family = "binomial", interact = TRUE)   # interaction is always binomial
+  linear          = list(family = "gaussian", interact = FALSE),
+  linear_interact = list(family = "gaussian", interact = TRUE),
+  binary          = list(family = "binomial", interact = FALSE),
+  interact        = list(family = "binomial", interact = TRUE)
 )
 
+# Functions for the 5 first stages
+stage_setup <- function(state, config)
+{
+  data_path <- config$data_path
+  state$pheno_file <- file.path(data_path, "dispdata_all_fraMathilde_20251024_fix_withFROH_new_order.csv")
+  state$orig_geno_files <- paste0(
+    data_path, "/combined_200k_70k_helgeland_south_corrected_snpfiltered_2024-02-05",
+    c(".map", ".ped", ".fam", ".bim", ".bed"))
+  state$data_path <- data_path
+
+  # Check that paths are correct
+  stopifnot(file.exists(get_plink_path(config)))
+  stopifnot(file.exists(state$pheno_file))
+  stopifnot(all(file.exists(state$orig_geno_files)))
+
+  # One sub-folder per run, tagged with parameters + a timestamp
+  state$run_id <- sprintf("size%s_pcs%d_seed%d_%s",
+                          ifelse(is.null(config$size), "ALL", config$size),
+                          config$npcs, config$seed, format(Sys.time(), "%Y%m%d_%H%M%S"))
+  state$results_dir <- file.path("results", state$run_id)
+  dir.create(state$results_dir, recursive = TRUE, showWarnings = FALSE)
+  cat(sprintf("Results will be saved to: %s\n", state$results_dir))
+
+  # Save the config so all hyper-parameters are stored
+  saveRDS(list(config = config, run_id = state$run_id, timestamp = Sys.time()),
+          file.path(state$results_dir, "metadata.rds"))
+  state$specs <- make_spec_grid(config)
+  state
+}
+
+stage_qc <- function(state, config)
+{
+  # Get ring numbers of all genotyped individuals
+  genotyped_inds <- get_genotyped_inds(fam_file = state$orig_geno_files[3], sel = 1)
+
+  # Basic quality control of the genomic data:
+  # remove SNPs/individuals with too much missing data, and SNPs with too little variation (maf)
+  state$qc_filters <- list(genorate_ind = 0.05,
+                           genorate_snp = 0.1,
+                           maf = 0.01)
+
+  # Perform quality control
+  state$qc_overall <- do_qc(fam_file = state$orig_geno_files[3],
+                            ncores = config$threads,
+                            mem = 8000,
+                            qc_filt = state$qc_filters,
+                            keep_inds = genotyped_inds,
+                            sys = "",
+                            resp = "overall",
+                            config = config)
+
+  # Get ring numbers for the genotyped individuals meeting the quality control requirements
+  state$genotyped_inds_qc <- get_genotyped_inds(fam_file = state$qc_overall[2], sel = 1)
+  state
+}
+
+stage_data <- function(state, config)
+{
+  # User defined list of islands used (based on number of measurements)
+  isls <- c(20, 22, 23, 24, 26, 27, 28, 30, 33, 34, 35, 36, 38)
+
+  # Call the data wrangle function
+  state$dispersal_data <- dispersal_wrangle(filepath = state$pheno_file,
+                                            genotyped_inds = state$genotyped_inds_qc,
+                                            islands = isls,
+                                            testing = config$size)
+
+  # List and save the ring numbers of the individuals used in the study for replicability
+  state$analysis_inds <- unique(state$dispersal_data$ringnr)
+  saveRDS(state$analysis_inds, file.path(state$results_dir, "ringnr_list.rds"))
+  state
+}
+
+stage_geno <- function(state, config)
+{
+  # Get the files for genetic data of just the chosen phenotyped birds
+  state$geno_files <- do_qc(fam_file = state$qc_overall[2],
+                            ncores = config$threads,
+                            mem = 8 * 6000,
+                            qc_filt = state$qc_filters,
+                            keep_inds = state$analysis_inds,
+                            sys = "helgeland",
+                            resp = "dispersal",
+                            config = config)
+
+  # Get the GRM files for the phenotyped birds
+  state$grm_files <- make_raw_grm(analysis_inds = state$analysis_inds,
+                                  bfile = gsub(".{4}$", "", state$geno_files[2]),
+                                  frq_file = state$geno_files[5],
+                                  ncores = config$threads,
+                                  mem = 8000,
+                                  qc_filt = state$qc_filters,
+                                  resp = "dispersal",
+                                  sys = "helgeland",
+                                  config = config)
+  state
+}
+
+stage_grm <- function(state, config)
+{
+  # Compute the GRM based on the GRM files
+  grm_obj <- compute_grm_obj(frq_file = state$geno_files[5],
+                             rel_file = state$grm_files[2],
+                             id_file = state$grm_files[1],
+                             bim_file = state$grm_files[3],
+                             pheno_data = state$dispersal_data,
+                             id_col = 1)
+
+  # Compute PC data based on the GRM
+  pc_data <- make_rspectra_grm(grm_files = file.path(state$data_path, "grm_dispersal_helgeland"),
+                               k = config$npcs)
+
+  # Phenotype rows must follow the GRM column order
+  ord <- match(colnames(grm_obj$grm), state$dispersal_data$idx)
+  stopifnot("GRM individuals missing in phenotype data" = !anyNA(ord))
+  dd <- state$dispersal_data[ord, ]
+
+  # Save the GRM, PC data and ordered phenotype+environmental data
+  state$grm_obj <- grm_obj
+  state$pc_data <- pc_data
+  state$dispersal_data <- dd
+  state
+}
+
+# Helper functions
 dispersal_wrangle <- function(filepath,
                               genotyped_inds,
                               islands,
                               testing = NULL)
 {
-  #' Parse dispersal data file and return corresponding data frame
-  #'
-  #' @param filepath File path to the dispersal data file, the function is
-  #' specified to the file "dispdata_all_fraMathilde_20251024_fix.csv"
-  #' @param genotyped_inds List of FIDs (ringnrs) of possible individuals, i.e.
-  #' those that have been genotyped
-  #' @param islands List of island codes to filter the data by. Individuals need
-  #' both natal and adult island to be in this list
-  #' @param testing Number of individuals used for data set. Passing NULL uses
-  #' all individuals
-  #'
-  #' @return Data frame with the relevant columns for genomic prediction
-  #' @export
-  # Load data
   dat <- fread(file = filepath, header = TRUE, data.table = FALSE) %>%
     # Keep only the...
     dplyr::filter(dispersal %in% !(is.na(dispersal))) %>%
@@ -44,43 +157,33 @@ dispersal_wrangle <- function(filepath,
                     sex = factor(ifelse(dat$Sex == 1, "m", "f")),
                     hatch_year = factor(dat$HatchYear),
                     F_ROH = dat$FROH,
-                    island = factor(dat$AdultIsland),
                     first_island = factor(dat$NatalIsland),
                     idx = match(dat$ringnr, unique(dat$ringnr)))
 
   # Define which islands are of which type
-  inner <- c("20", "26", "27", "28", "38")
+  # inner <- c("20", "26", "27", "28", "38")
+  # outer <- c("22", "23", "24")
+  # other <- islands[!(islands %in% c(inner, outer))]
+
+  # Define which islands are of which type
   outer <- c("22", "23", "24")
-  other <- islands[!(islands %in% c(inner, outer))]
+  inner <- islands[!(islands %in% c(outer))]
 
   # Set the island types, as these are the environmental variables we will use
   dat <- dat %>%
     mutate(
-      island_type = factor(
-        case_when(
-          island %in% other ~ "other",
-          island %in% outer ~ "outer",
-          .default = "inner"
-        ),
-        levels = c("inner", "other", "outer")
-      )
-    )
-
-  dat <- dat %>%
-    mutate(
       first_island_type = factor(
         case_when(
-          first_island %in% other ~ "other",
           first_island %in% outer ~ "outer",
           .default = "inner"
         ),
-        levels = c("inner", "other", "outer")
+        levels = c("inner", "outer")
       )
     )
 
   if (!is.null(testing)) {
     s <- sort(sample(dim(dat)[1], testing))
-    while (any(summary(dat$island_type[s]) == 0)) {
+    while (any(summary(dat$first_island_type[s]) == 0)) {
       s <- sample(dim(dat)[1], testing)
     }
     dat <- dat[s, ]
@@ -90,79 +193,9 @@ dispersal_wrangle <- function(filepath,
   dat
 }
 
-make_cv_test_sets <- function(analysis_inds,
-                              kfolds = 10)
-{
-  #' Function to make CV folds from a set of FIDs (ringnrs)
-  #'
-  #' @param analysis_inds A list of FIDs (ringnrs) for CV folds
-  #' @param num_folds The number of folds
-  #'
-  #' @return A list of test individuals in each fold
-  #' @export
-  n <- length(analysis_inds)
-
-  # Split individuals into n folds
-  scrambled <- sample(n)
-  folds <- cut(seq_len(n), kfolds)
-  levels(folds) <- seq_len(kfolds)
-
-  # Create list of test individuals in each fold
-  lapply(1:kfolds, function(fo) {
-    x <- analysis_inds[sort(scrambled[folds == fo])]
-    attributes(x) <- list(fo = fo)
-    x
-  })
-}
-
-check_train_test <- function(pheno_data,
-                             train_inds,
-                             test_inds)
-{
-  #' Simple function to check validity of train/test split
-  #'
-  #' @param pheno_data Data frame with id column called "ringnr"
-  #' @param train_inds IDs (ringnrs) of individuals in train set
-  #' @param test_inds IDs of individuals in test set
-  #'
-  #' @return Boolean for whether or not the train test split is valid
-  #' @export
-  if (class(train_inds) == "character") {
-    inds <- unique(pheno_data$ringnr)
-  }
-  else {
-    inds <- unique(pheno_data["ringnr"])
-  }
-  subset <- rje::is.subset(train_inds, inds) && rje::is.subset(test_inds, inds)
-  if (!length(test_inds) == 0) {
-    overlap <- length(intersect(train_inds, test_inds)) == 0
-    partition <- setequal(union(train_inds, test_inds), inds)
-  }
-  else {
-    overlap <- TRUE
-    partition <- setequal(train_inds, inds)
-  }
-
-  return(subset && overlap && partition)
-}
-
-prepare_data <- function(pheno_file,
-                         geno_files,
-                         config,
-                         genotyped_inds_qc)
-{
-  isls <- c(20, 22, 23, 24, 26, 27, 28, 30, 33, 34, 35, 36, 38)
-
-  dispersal_wrangle(
-    filepath = pheno_file,
-    genotyped_inds = genotyped_inds_qc,
-    islands = isls,
-    testing = config$size # Crucial for computational speed
-  )
-}
-
 make_spec_grid <- function(config)
 {
+  # Make a grid for relevant configuration parameters for the different models
   grid <- expand.grid(method = METHODS, variant = names(VARIANTS),
                       stringsAsFactors = FALSE)
   grid$name <- paste(grid$method, grid$variant, sep = "_")
@@ -187,121 +220,6 @@ make_spec_grid <- function(config)
          interact = v$interact)
   })
   setNames(specs, chosen$name)
-}
-
-stage_setup <- function(state, config)
-{
-  data_path <- config$data_path
-  state$pheno_file <- file.path(data_path, "dispdata_all_fraMathilde_20251024_fix_withFROH_new_order.csv")
-  state$orig_geno_files <- paste0(
-    data_path, "/combined_200k_70k_helgeland_south_corrected_snpfiltered_2024-02-05",
-    c(".map", ".ped", ".fam", ".bim", ".bed"))
-  state$data_path <- data_path
-
-  # Check that paths are correct
-  stopifnot(file.exists(get_plink_path(config)))
-  stopifnot(file.exists(state$pheno_file))
-  stopifnot(all(file.exists(state$orig_geno_files)))
-
-  # Basic quality control of the genomic data:
-  # remove SNPs/individuals with too much missing data, and SNPs with too little variation (maf)
-  state$qc_filters <- list(genorate_ind = 0.05,
-                           genorate_snp = 0.1,
-                           maf = 0.01)
-
-  # One sub-folder per run, tagged with parameters + a timestamp
-  state$run_id <- sprintf("size%s_pcs%d_seed%d_%s",
-                          ifelse(is.null(config$size), "ALL", config$size),
-                          config$npcs, config$seed, format(Sys.time(), "%Y%m%d_%H%M%S"))
-  state$results_dir <- file.path("results", state$run_id)
-  dir.create(state$results_dir, recursive = TRUE, showWarnings = FALSE)
-  cat(sprintf("Results will be saved to: %s\n", state$results_dir))
-
-  saveRDS(list(size = config$size, n_pcs = config$npcs, seed = config$seed,
-               mode = config$mode, models = selected_models(config),
-               config = config, run_id = state$run_id, timestamp = Sys.time()),
-          file.path(state$results_dir, "metadata.rds"))
-  state$specs <- make_spec_grid(config)
-  state
-}
-
-stage_qc <- function(state, config)
-{
-  genotyped_inds <- get_genotyped_inds(fam_file = state$orig_geno_files[3], sel = 1)
-
-  state$qc_overall <- do_qc(fam_file = state$orig_geno_files[3],
-                            ncores = config$threads,
-                            mem = 8000,
-                            qc_filt = state$qc_filters,
-                            keep_inds = genotyped_inds,
-                            sys = "",
-                            resp = "overall",
-                            config = config)
-
-  # Ring numbers for the genotyped individuals meeting the QC requirements
-  state$genotyped_inds_qc <- get_genotyped_inds(fam_file = state$qc_overall[2], sel = 1)
-  state
-}
-
-stage_data <- function(state, config)
-{
-  state$dispersal_data <- prepare_data(state$pheno_file,
-                                       state$orig_geno_files,
-                                       config,
-                                       state$genotyped_inds_qc)
-
-  state$analysis_inds <- unique(state$dispersal_data$ringnr)
-  saveRDS(state$analysis_inds, file.path(state$results_dir, "ringnr_list.rds"))
-  state
-}
-
-stage_geno <- function(state, config)
-{
-  state$geno_files <- do_qc(fam_file = state$qc_overall[2],
-                            ncores = config$threads,
-                            mem = 8 * 6000,
-                            qc_filt = state$qc_filters,
-                            keep_inds = state$analysis_inds,
-                            sys = "helgeland",
-                            resp = "dispersal",
-                            config = config)
-
-  state$grm_files <- make_raw_grm(analysis_inds = state$analysis_inds,
-                                  bfile = gsub(".{4}$", "", state$geno_files[2]),
-                                  frq_file = state$geno_files[5],
-                                  ncores = config$threads,
-                                  mem = 8000,
-                                  qc_filt = state$qc_filters,
-                                  resp = "dispersal",
-                                  sys = "helgeland",
-                                  config = config)
-  state
-}
-
-# R-side objects: GRM, PCs, and alignment of the phenotype data to the GRM
-stage_grm <- function(state, config)
-{
-  grm_obj <- compute_grm_obj(frq_file = state$geno_files[5],
-                             rel_file = state$grm_files[2],
-                             id_file = state$grm_files[1],
-                             bim_file = state$grm_files[3],
-                             pheno_data = state$dispersal_data,
-                             id_col = 1)
-
-  # NOTE: path prefix kept as in the old main.R; check that it matches grm_files
-  pc_data <- make_rspectra_grm(grm_files = file.path(state$data_path, "grm_dispersal_helgeland"),
-                               k = config$npcs)
-
-  # Phenotype rows must follow the GRM column order, otherwise the random
-  # effect indices (id_*) refer to the wrong individuals.
-  ord <- match(colnames(grm_obj$grm), state$dispersal_data$idx)
-  stopifnot("GRM individuals missing in phenotype data" = !anyNA(ord))
-  dd <- state$dispersal_data[ord, ]
-
-  state$grm_obj <- grm_obj
-  state$pc_data <- pc_data
-  state$dispersal_data <- dd
-  state
 }
 
 # ====================================================

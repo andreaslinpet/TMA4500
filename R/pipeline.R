@@ -6,12 +6,12 @@ PIPELINE_STAGES <- c("setup", "qc", "data", "geno", "grm", "sim", "design", "fit
 
 run_pipeline <- function(config,
                          state = list(),
-                         from = "setup")
+                         stages = PIPELINE_STAGES)
 {
   if (isTRUE(config$evaluate)) {
-    stages <- PIPELINE_STAGES
+    stages <- stages
   } else {
-    stages <- PIPELINE_STAGES[-length(PIPELINE_STAGES)]
+    stages <- stages[-length(stages)]
   }
 
   for (stage in stages) {

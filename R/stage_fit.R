@@ -4,119 +4,7 @@
 
 # A lot of the code in this file becomes a bit more messy,
 # this is to allow for models fitting in parallel.
-# The stage_fit function at the bottom creates models
-# via the build_model function
-
-model_data <- function(spec, state)
-{
-  cbind(state$dispersal_data, state[[paste0(spec$method, "_data")]]$index)
-}
-
-build_model <- function(spec, state, config)
-{
-  if (spec$method == "gam") {
-    md <- state$gam_data
-  } else {
-    md <- state$bpcrr_data
-  }
-  priors <- state$priors[[spec$name]]
-  data <- model_data(spec, state)
-  terms  <- genetic_terms(spec, data, md, priors)
-
-  extra <- character(0)
-  if (isFALSE(config$simulate)) {
-    assign("hyper_hatch", priors$hatch, envir = terms$env)
-    extra <- 'f(hatch_year, model = "iid", hyper = hyper_hatch)'
-  }
-
-  formula <- reformulate(c(state$effects_vec, terms$terms, extra), response = "y_na")
-  environment(formula) <- terms$env
-
-  list(name = spec$name,
-       spec = spec,
-       comps = md$components,
-       formula = formula,
-       data = data,
-       args = inla_args(spec, priors, config))
-}
-
-genetic_terms <- function(spec, data, md, priors)
-{
-  comps <- if (isTRUE(spec$interact)) md$components else "main"
-  env   <- new.env(parent = globalenv())
-
-  # GxE components use their own prior; fall back to a shared "gxe" entry
-  pick <- function(x, comp) if (comp %in% names(x)) x[[comp]] else x[["gxe"]]
-
-  if (spec$method == "bpcrr") {
-    stopifnot("Z must have one row per bird" = nrow(md$Z) == nrow(data))
-    assign("Z", md$Z, envir = env)
-  }
-
-  terms <- character(0)
-  for (comp in comps) {
-    idx <- paste0("id_", comp)
-    stopifnot("Index column missing in data" = idx %in% names(data))
-
-    if (spec$method == "gam") {
-      Cmat <- md$Cmat[[comp]]
-      stopifnot("Cmatrix size does not match the index" =
-                  nrow(Cmat) == max(data[[idx]], na.rm = TRUE))
-      assign(paste0("Cmat_", comp),  Cmat,                      envir = env)
-      assign(paste0("hyper_", comp), pick(priors$hyper, comp),  envir = env)
-      terms[comp] <- sprintf(
-        'f(%s, model = "generic0", constr = FALSE, Cmatrix = Cmat_%s, hyper = hyper_%s)',
-        idx, comp, comp)
-
-    } else if (spec$method == "bpcrr") {
-      V <- pick(priors$var, comp)
-      PCvar <- colVars(md$Z)
-      tot_PCvar <- sum(PCvar)
-      assign(paste0("hyper_", comp),
-             list(prec = list(initial = log(tot_PCvar / V), fixed = TRUE)), envir = env)
-      terms[comp] <- sprintf('f(%s, model = "z", Z = Z, hyper = hyper_%s)', idx, comp)
-
-      # sprintf('f(%s, model = "z", Z = Z, hyper = list(prec = list(initial=log(0.5), prior = "pc.prec", param = c(1, 0.05), fixed = FALSE)))', idx)
-      # sprintf('f(%s, model = "z", Z = Z, hyper = list(prec = list(prior = "loggamma", param = c(1, 5e-5), fixed = FALSE)))', idx)
-    } else stop("Unknown method: ", spec$method)
-  }
-  list(terms = unname(terms), env = env)
-}
-
-inla_args <- function(spec, priors, config)
-{
-  args <- list(verbose           = isTRUE(config$verbose),
-               control.compute   = list(config = isTRUE(config$evaluate)),
-               control.predictor = list(compute = TRUE, link = 1),
-               family            = spec$family)
-  if (spec$family == "gaussian")
-    args$control.family <- list(hyper = list(prec = priors$resid$prec))
-  args
-}
-
-fit_inla <- function(model, test_inds)
-{
-  data <- model$data
-  data$y_na <- data$y
-  data$y_na[data$ringnr %in% test_inds] <- NA
-  #do.call(INLA::inla, c(list(formula = model$formula, data = data), model$args))
-  fit <- do.call(INLA::inla, c(list(formula = model$formula, data = data), model$args))
-  fit <- INLA::inla.rerun(fit, plain = TRUE)
-  return(fit)
-}
-
-fit_model <- function(m, splits, threads, evaluate)
-{
-  INLA::inla.setOption(num.threads = sprintf("%d:1", as.integer(threads)))
-  t0  <- Sys.time()
-  out <- tryCatch(
-    lapply(splits, function(sp) {
-      fit <- fit_inla(m, sp$test)
-      if (evaluate) evaluate_fit(fit, m, sp) else fit     # the fit is dropped when evaluating
-    }),
-    error = function(e) conditionMessage(e))
-  list(out = out, seconds = as.numeric(difftime(Sys.time(), t0, units = "secs")))
-}
+# The stage_fit function creates models via the build_model function
 
 stage_fit <- function(state, config)
 {
@@ -138,6 +26,8 @@ stage_fit <- function(state, config)
     splits = state$splits,
     threads = threads,
     evaluate = isTRUE(config$evaluate),
+    truth = if (isTRUE(config$simulate)) data.frame(id = state$dispersal_data$ringnr,
+                        add = state$effects$g_additive, gxe = state$effects$g_gxe) else NULL,
     future.seed = TRUE,
     future.scheduling = Inf,
     future.packages = c("INLA", "PRROC")
@@ -165,9 +55,149 @@ stage_fit <- function(state, config)
     saveRDS(state$results, file.path(state$results_dir, "results.rds"))
   } else {
     state$fits <- out
-    saveRDS(out, file.path(state$results_dir, "fits.rds"))
+    saveRDS(state, file.path(state$results_dir, "state.rds"))
   }
   state
+}
+
+build_model <- function(spec, state, config)
+{
+  if (spec$method == "gam") {
+    md <- state$gam_data
+  } else {
+    md <- state$bpcrr_data
+  }
+  priors <- state$priors[[spec$name]]
+  data <- cbind(state$dispersal_data, state[[paste0(spec$method, "_data")]]$index)
+  terms  <- genetic_terms(spec, data, md, priors)
+
+
+  extra <- character(0)
+  if (isFALSE(config$simulate)) {
+    assign("hyper_hatch", priors$hatch, envir = terms$env)
+    extra <- 'f(hatch_year, model = "iid", hyper = hyper_hatch)'
+  }
+
+  formula <- reformulate(c(state$effects_vec, terms$terms, extra), response = "y_na")
+  environment(formula) <- terms$env
+
+  list(name = spec$name,
+       spec = spec,
+       comps = md$components,
+       formula = formula,
+       data = data,
+       args = inla_args(spec, priors, config))
+}
+
+gamma_from_quantiles <- function(lo, hi)
+{
+  target2 <- function(theta, prec.low, prec.up){
+    alpha <- exp(theta)
+    part1 <- abs(pgamma(prec.low, alpha[1], alpha[2])-0.025)
+    part2 <- abs(pgamma(prec.up, alpha[1], alpha[2])-0.975)
+    return((part1^2+part2^2))
+  }
+  res <- optim(log(c(1,.001)), target2, prec.low=lo, prec.up=hi)
+  theta <- res$par
+  alpha <- exp(theta)
+  alpha
+}
+
+make_bpcrr_prior <- function(type, V, upper, tot_PCvar, tau = 0.05, fold = 4)
+{
+  init <- log(tot_PCvar / V)
+  switch(type,
+         fixed = list(prec = list(initial = init, fixed = TRUE)),
+         gamma = {
+           ab <- gamma_from_quantiles(lo = tot_PCvar / (fold * V),
+                                      hi = tot_PCvar * fold / V)
+           list(prec = list(initial = init, prior = "loggamma",
+                            param = unname(ab), fixed = FALSE))
+         },
+         pc = list(prec = list(initial = init, prior = "pc.prec",
+                               param = c(sqrt(upper / tot_PCvar), tau), fixed = FALSE)),
+         vague = list(prec = list(initial = init, prior = "loggamma",
+                                  param = c(1, 5e-5), fixed = FALSE)),
+         stop("Unknown bpcrr_prior: ", type))
+}
+
+genetic_terms <- function(spec, data, md, priors)
+{
+  comps <- if (isTRUE(spec$interact)) md$components else "main"
+  env   <- new.env(parent = globalenv())
+
+  # GxE components use a shared "gxe" entry if no other is given
+  pick <- function(x, comp) if (comp %in% names(x)) x[[comp]] else x[["gxe"]]
+
+  if (spec$method == "bpcrr") {
+    stopifnot("Z must have one row per bird" = nrow(md$Z) == nrow(data))
+    assign("Z", md$Z, envir = env)
+  }
+
+  terms <- character(0)
+  for (comp in comps) {
+    idx <- paste0("id_", comp)
+    stopifnot("Index column missing in data" = idx %in% names(data))
+
+    if (spec$method == "gam") {
+      Cmat <- md$Cmat[[comp]]
+      stopifnot("Cmatrix size does not match the index" =
+                  nrow(Cmat) == max(data[[idx]], na.rm = TRUE))
+      assign(paste0("Cmat_", comp),  Cmat,                      envir = env)
+      assign(paste0("hyper_", comp), pick(priors$hyper, comp),  envir = env)
+      terms[comp] <- sprintf(
+        'f(%s, model = "generic0", constr = FALSE, Cmatrix = Cmat_%s, hyper = hyper_%s)',
+        idx, comp, comp)
+
+    } else if (spec$method == "bpcrr") {
+      V <- pick(priors$var, comp)
+      PCvar <- colVars(md$Z)
+      tot_PCvar <- sum(PCvar)
+      assign(paste0("hyper_", comp),
+             make_bpcrr_prior(priors$bpcrr_type, V,
+                              pick(priors$upper, comp), tot_PCvar), envir = env)
+      terms[comp] <- sprintf('f(%s, model = "z", Z = Z, hyper = hyper_%s)', idx, comp)
+    } else stop("Unknown method: ", spec$method)
+  }
+  list(terms = unname(terms), env = env)
+}
+
+inla_args <- function(spec, priors, config)
+{
+  args <- list(verbose           = isTRUE(config$verbose),
+               control.compute   = list(config = isTRUE(config$evaluate)),
+               control.predictor = list(compute = TRUE, link = 1),
+               family            = spec$family)
+  if (spec$family == "gaussian")
+    args$control.family <- list(hyper = list(prec = priors$resid$prec))
+  args
+}
+
+fit_inla <- function(model, test_inds)
+{
+  data <- model$data
+  data$y_na <- data$y
+  data$y_na[data$ringnr %in% test_inds] <- NA
+  fit <- do.call(INLA::inla, c(list(formula = model$formula, data = data), model$args))
+  fit <- INLA::inla.rerun(fit, plain = TRUE)
+  return(fit)
+}
+
+fit_model <- function(m, splits, threads, evaluate, truth = NULL)
+{
+  INLA::inla.setOption(num.threads = sprintf("%d:1", as.integer(threads)))
+  t0  <- Sys.time()
+  out <- tryCatch(
+    lapply(splits, function(sp) {
+      fit <- fit_inla(m, sp$test)
+      if (evaluate) {
+        evaluate_fit(fit, m, sp, truth = truth)
+      } else {
+        fit
+      }
+    }),
+    error = function(e) conditionMessage(e))
+  list(out = out, seconds = as.numeric(difftime(Sys.time(), t0, units = "secs")))
 }
 
 # ======================================================
@@ -189,9 +219,28 @@ auc_pr <- function(y, s)
 
 set_metrics <- function(df)
 {
-  data.frame(n = nrow(df), n_pos = sum(df$y == 1),
-             auc_roc = auc_roc(df$y, df$fitted), auc_pr = auc_pr(df$y, df$fitted),
-             cor_fitted_y = cor(df$fitted, df$y), cor_ebv_y = cor(df$ebv_total, df$y))
+  # Determine if y is binary (contains only 0, 1, and/or NAs)
+  is_binary <- all(df$y[!is.na(df$y)] %in% c(0, 1))
+
+  if (is_binary) {
+    data.frame(
+      n            = nrow(df),
+      n_pos        = sum(df$y == 1, na.rm = TRUE),
+      auc_roc      = auc_roc(df$y, df$fitted),
+      auc_pr       = auc_pr(df$y, df$fitted),
+      cor_fitted_y = cor(df$fitted, df$y, use = "pairwise.complete.obs"),
+      cor_ebv_y    = cor(df$ebv_total, df$y, use = "pairwise.complete.obs")
+    )
+  } else {
+    data.frame(
+      n            = nrow(df),
+      n_pos        = NA_real_,
+      auc_roc      = NA_real_,
+      auc_pr       = NA_real_,
+      cor_fitted_y = cor(df$fitted, df$y, use = "pairwise.complete.obs"),
+      cor_ebv_y    = cor(df$ebv_total, df$y, use = "pairwise.complete.obs")
+    )
+  }
 }
 
 component_effects <- function(comp, fit, d)
@@ -199,16 +248,25 @@ component_effects <- function(comp, fit, d)
   idx  <- d[[paste0("id_", comp)]]
   re   <- fit$summary.random[[paste0("id_", comp)]]
   rows <- which(!is.na(idx))
-  # BPCRR: re = nrow(d) individual effects first, then one row per PC.
-  # Indices must stay within the first nrow(d) rows, so PC rows are never used.
+
+  # Handle empty rows safely to avoid length 1 vs 0 data.frame errors
+  if (length(rows) == 0) {
+    return(data.frame(id = character(0), component = character(0),
+                      mean = numeric(0), sd = numeric(0)))
+  }
+
   stopifnot("index points past the individual effects" = max(idx[rows]) <= nrow(d))
   pos  <- match(idx[rows], re$ID)
   stopifnot(!anyNA(pos))
-  data.frame(id = d$ringnr[rows], component = comp,
+
+  data.frame(id = d$ringnr[rows], component = rep(comp, length(rows)),
              mean = re$mean[pos], sd = re$sd[pos])
 }
+cor_or_na <- function(x, y)
+  if (sum(is.finite(x) & is.finite(y)) > 2 && sd(x, na.rm = TRUE) > 0 && sd(y, na.rm = TRUE) > 0)
+    cor(x, y, use = "complete.obs") else NA_real_
 
-evaluate_fit <- function(fit, m, sp, nsamples = 500)
+evaluate_fit <- function(fit, m, sp, nsamples = 500, truth = NULL)
 {
   d     <- m$data
   env   <- d$first_island_type;  stopifnot(is.factor(env))
@@ -220,20 +278,50 @@ evaluate_fit <- function(fit, m, sp, nsamples = 500)
                      group = env, y = d$y,
                      fitted = fit$summary.fitted.values$mean,
                      ebv_main = component_effects("main", fit, d)$mean)
-  for (e in nonref) pred[[paste0("gxe_", e)]] <- NA_real_
+
+    for (e in nonref) pred[[paste0("gxe_", e)]] <- NA_real_
   for (e in setdiff(comps, "main")) {
     g <- component_effects(e, fit, d)
-    pred[match(g$id, d$ringnr), paste0("gxe_", e)] <- g$mean
+    if (nrow(g) > 0) {
+      pred[match(g$id, d$ringnr), paste0("gxe_", e)] <- g$mean
+    }
   }
   pred$ebv_total <- pred$ebv_main +
     rowSums(pred[paste0("gxe_", nonref)], na.rm = TRUE)
 
-  metrics <- do.call(rbind, lapply(unique(pred$set), function(s)
-    cbind(model = m$name, split = sp$id, set = s, set_metrics(pred[pred$set == s, ]))))
+  # True simulated effects (only when truth is supplied)
+  if (!is.null(truth)) {
+    tr <- truth[match(d$ringnr, truth$id), ]
+    pred$true_main  <- tr$add
+    pred$true_gxe   <- tr$gxe
+    pred$true_total <- tr$add + tr$gxe
+    gxe_cols <- paste0("gxe_", nonref)
+    pred$est_gxe <- ifelse(rowSums(!is.na(pred[gxe_cols])) > 0,
+                           rowSums(pred[gxe_cols], na.rm = TRUE), NA_real_)
+  }
+
+  cors <- function(p) {
+    o <- p$group != levels(env)[1]
+    data.frame(cor_main  = cor_or_na(p$ebv_main,  p$true_main),
+               cor_total = cor_or_na(p$ebv_total, p$true_total),
+               cor_gxe   = cor_or_na(p$est_gxe[o], p$true_gxe[o]))
+  }
+
+  metrics <- do.call(rbind, lapply(unique(pred$set), function(s) {
+    p   <- pred[pred$set == s, ]
+    row <- cbind(model = m$name, split = sp$id, set = s, set_metrics(p))
+    if (!is.null(truth)) row <- cbind(row, cors(p))
+    row
+  }))
 
   va <- posterior_variances(fit, d, comps, nsamples)
-  if (m$spec$method == "gam") va <- rbind(va, marginal_variances(fit, comps))
-  va <- cbind(model = m$name, split = sp$id, va)
+  if (m$spec$method == "gam") {
+    mv <- marginal_variances(fit, comps)
+    if (nrow(mv) > 0) va <- rbind(va, mv)
+  }
+  if (nrow(va) > 0) {
+    va <- cbind(model = m$name, split = sp$id, va)
+  }
 
   list(pred = pred, metrics = metrics, variances = va)
 }
@@ -245,42 +333,71 @@ summarize_draws <- function(draws, method)       # draws: quantities x samples
              q50  = apply(draws, 1, quantile, 0.5),
              q975 = apply(draws, 1, quantile, 0.975), row.names = NULL)
 
-posterior_variances <- function(fit, d, comps, nsamples = 500)
+posterior_variances <- function(fit, d, comps, nsamples = 2000)
 {
   env       <- d$first_island_type
-  samples   <- INLA::inla.posterior.sample(nsamples, fit)   # needs control.compute config = TRUE
+  samples   <- INLA::inla.posterior.sample(nsamples, fit)
   lat_names <- rownames(samples[[1]]$latent)
 
-  # latent-vector positions of each component's effects, for the birds that have it
   loc <- lapply(setNames(comps, comps), function(cmp) {
     idx  <- d[[paste0("id_", cmp)]]
     rows <- which(!is.na(idx))
+    if (length(rows) == 0) return(list(rows = rows, pos = integer(0)))
     pos  <- match(paste0("id_", cmp, ":", idx[rows]), lat_names)
     stopifnot(!anyNA(pos))
     list(rows = rows, pos = pos)
   })
-  for (e in setdiff(comps, "main")) stopifnot(identical(loc[[e]]$rows, which(env == e)))
+
+  for (e in setdiff(comps, "main")) {
+    if (!is.null(loc[[e]]) && length(loc[[e]]$rows) > 0) {
+      stopifnot(identical(loc[[e]]$rows, which(env == e)))
+    }
+  }
 
   one <- function(s) {
     lat  <- s$latent[, 1]
-    main <- lat[loc$main$pos]                       # one value per bird, data order
-    out  <- c(V_main = var(main))
+    if (length(loc$main$pos) == 0) return(NULL)
+    main <- lat[loc$main$pos]
+    out  <- c(V_main = var(main, na.rm = TRUE))
     for (e in levels(env)) {
       rows <- which(env == e)
+      if (length(rows) == 0) next
       tot  <- main[rows]
-      if (e %in% names(loc)) {                      # environment with its own GxE component
+      if (e %in% names(loc) && length(loc[[e]]$pos) > 0) {
         g   <- lat[loc[[e]]$pos]
-        tot <- tot + g
-        out[paste0("V_gxe_", e)]        <- var(g)
-        out[paste0("cor_main_gxe_", e)] <- cor(main[rows], g)
+        if (length(g) == length(tot)) {
+          tot <- tot + g
+          out[paste0("V_gxe_", e)]        <- var(g, na.rm = TRUE)
+          out[paste0("cor_main_gxe_", e)] <- cor_or_na(main[rows], g)
+        }
       }
-      out[paste0("V_total_", e)] <- var(tot)
-      if (e %in% names(loc))
+      out[paste0("V_total_", e)] <- var(tot, na.rm = TRUE)
+      if (e %in% names(loc) && !is.na(out[paste0("V_gxe_", e)]) && !is.na(out[paste0("V_total_", e)])) {
         out[paste0("gxe_to_total_", e)] <- out[[paste0("V_gxe_", e)]] / out[[paste0("V_total_", e)]]
+      }
     }
     out
   }
-  summarize_draws(sapply(samples, one), "posterior_sample")
+
+  draws_list <- lapply(samples, one)
+  draws_list <- draws_list[!sapply(draws_list, is.null)]
+  if (length(draws_list) == 0) {
+    return(data.frame(quantity = character(0), method = character(0),
+                      post_mean = numeric(0), post_sd = numeric(0),
+                      q025 = numeric(0), q50 = numeric(0), q975 = numeric(0)))
+  }
+
+  draws <- do.call(cbind, draws_list)
+  post_mode <- function(x) {
+    x <- x[is.finite(x)]
+    if (length(x) < 5 || sd(x) == 0) return(median(x))
+    d <- density(x, adjust = 1.5)
+    d$x[which.max(d$y)]
+  }
+
+  res <- summarize_draws(draws, "posterior_sample")
+  res$post_mode <- apply(draws, 1, post_mode)[match(res$quantity, rownames(draws))]
+  res
 }
 
 # GAM only: posterior of the variance parameter sigma^2 = 1 / precision

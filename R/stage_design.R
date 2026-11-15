@@ -1,3 +1,7 @@
+# ======================================================
+# Functions for model design
+# ======================================================
+
 stage_design <- function(state, config)
 {
   # Extract dispersal data and find priors
@@ -14,9 +18,10 @@ stage_design <- function(state, config)
   # Set seed (as this might not have been done if using real data)
   set.seed(config$seed)
 
-  # Find the correct GRM and PC data (for both main and GxE-effects)
-  state$gam_data <- prepare_gam_data(state, config)
-  state$bpcrr_data <- prepare_bpcrr_data(state, config)
+  # Find the correct GRM and PC data (for both main and GxE-effects),
+  # only for the methods that are actually fitted
+  if (spec_uses(state$specs, "gam"))   state$gam_data   <- prepare_gam_data(state, config)
+  if (spec_uses(state$specs, "bpcrr")) state$bpcrr_data <- prepare_bpcrr_data(state, config)
 
   # Create train/test splits, cv folds or no splits based on mode
   state$splits <- make_splits(config$mode,
@@ -74,9 +79,19 @@ build_priors <- function(spec, state, config)
   env  <- state$dispersal_data$first_island_type
   p_nr <- mean(env != levels(env)[1])
   if (!isTRUE(spec$interact)) V[["main"]] <- V[["main"]] + V[["gxe"]]  # absorbs GxE
-  V[["gxe"]] <- V[["gxe"]] / p_nr                                      # pooled -> within-group
 
-  upper <- V * 2 # This could be upped
+  # Pooled GxE variance -> variance within the group(s) that carry a GxE-term.
+  # Reference model: only non-reference birds have one (share p_nr of the birds).
+  # Redundant model: every bird has one, so within-group variance = pooled variance.
+  # In both cases the pooled prior variance of a bird is V_main + V_gxe.
+  share_gxe <- if (isTRUE(spec$redundant)) 1 else p_nr
+  V[["gxe"]] <- V[["gxe"]] / share_gxe
+
+  # upper = coefficient * V is the 95th percentile of the PC prior on the variance
+  # (the GAM coefficient comes from config; BPCRR keeps 2 unless bpcrr_spec$upper is set)
+  upper_coef <- if (spec$method == "gam") config$gam_spec$upper
+  else config$bpcrr_spec$upper %||% 2
+  upper <- V * upper_coef
 
   list(
     var        = V,
@@ -84,7 +99,7 @@ build_priors <- function(spec, state, config)
     hyper      = lapply(upper, make_prior),
     residual   = if (spec$family == "gaussian") make_prior(resid_var) else NULL,
     hatch_year = make_prior(V[["main"]]),
-    bpcrr_type = if (spec$method == "bpcrr") config$bpcrr_prior else NULL
+    bpcrr_type = if (spec$method == "bpcrr") config$bpcrr_spec$prior else NULL
   )
 }
 
@@ -98,7 +113,11 @@ prepare_gam_data <- function(state, config)
   index <- data.frame(id_main = seq_len(n))
   Cmat  <- list(main = state$grm_obj$inv_grm)
 
-  for (lvl in levels(env)[-1]) {
+  # A redundant model also gets a GxE-term for the reference environment
+  redundant <- any(vapply(state$specs, function(s) isTRUE(s$redundant), logical(1)))
+  gxe_lvls  <- if (redundant) levels(env) else levels(env)[-1]
+
+  for (lvl in gxe_lvls) {
     rows <- which(env == lvl)
     stopifnot(length(rows) > 1)
 
@@ -112,14 +131,16 @@ prepare_gam_data <- function(state, config)
     Cmat[[lvl]] <- Cinv
   }
 
-  list(index = index, Cmat = Cmat, components = c("main", levels(env)[-1]))
+  list(index = index, Cmat = Cmat,
+       components = c("main", levels(env)[-1]),
+       components_redundant = if (redundant) c("main", levels(env)) else NULL)
 }
 
 prepare_bpcrr_data <- function(state, config)
 {
   dd <- state$dispersal_data
   pc <- state$pc_data
-  k  <- config$npcs
+  k  <- config$bpcrr_spec$npcs
   env <- dd$first_island_type
   n   <- nrow(dd)
 

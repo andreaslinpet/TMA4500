@@ -24,6 +24,7 @@ prior_gxe_heritability: 0.1 # \tilde{V}_{GxE} in thesis
 bpccr_spec:
   npcs: 150      # Number of PCs to use
   prior: "gamma" # "fixed", "gamma", "pc", "vague", see stage_fit.R
+  upper: 2       # Only relevant if "pc" is used for prior
 
 # GAM specifications
 # ----------------------------------------------------------

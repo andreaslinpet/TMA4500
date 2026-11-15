@@ -1,34 +1,59 @@
-size: 500
-npcs: 150
-seed: 2
-threads: 8
-plink_path: "C:/Program Files (x86)/plink/plink.exe"
-data_path: "../data_gpwild"
-prior_heritability: 0.2
-prior_gxe_heritability: 0.05
+# ==========================================================
+# Configuration of genomic prediction pipeline
+# ==========================================================
 
-mode: "traintest"
-
-models:
-  bpcrr_linear: 0
-  bpcrr_binary: 1
+# Main configuration options
+# ----------------------------------------------------------
+size: 500         # No. individuals included, "null" uses all
+seed: 2           # Seed for train-test split and simulations
+mode: "traintest" # "inference", "traintest" or "cv"
+evaluate: true    # Return evaluation or models
+models:           # Models to include in the run, fitted in parallel
+  bpcrr: 1
   bpcrr_interact: 1
-  gam_linear: 0
-  gam_binary: 1
-  gam_interact: 1
+  gam: 1
+  gam_interact: 0
 
-evaluate: false
-k_folds: 10
-verbose: true
+# Prior heritability guesses
+# ----------------------------------------------------------
+prior_heritability: 0.2     # \tilde{V}_A in thesis
+prior_gxe_heritability: 0.1 # \tilde{V}_{GxE} in thesis
 
+# BPCRR specifications
+# ----------------------------------------------------------
+npcs: 150            # Number of PCs to use
+bpcrr_prior: "gamma" # "fixed", "gamma", "pc", "vague", see stage_fit.R
+
+# GAM specifications
+# ----------------------------------------------------------
+redundant: false # Whether to include GxE-term for all environments
+upper: 2         # Coefficient for 95th percentile of PC prior
+
+# Thread and parallel configuration
+# ----------------------------------------------------------
+threads: 8
 parallel:
   workers: 4
   threads_per_model: 2
 
-simulate: true
-
+# Simulation specifications
+# ----------------------------------------------------------
+simulate: true # Skips simulation step if "false"
 sim:
-  binary: true
-  shares: {add: 0.5, gxe: 0.25, env: 0}
+  scenario: "scale_only" # "model", "model_inverse", "equal_variance", "mean_shift", "scale_only"
+  binary: false
+  resid_var: 1
+  shares: {add: 0.2, gxe: 0.1, env: 0}
   prop_causal: 0.1
   prop_gxe: 0.5
+  oracle: false
+
+# Program paths
+# ----------------------------------------------------------
+plink_path: "C:/Program Files (x86)/plink/plink.exe"
+data_path: "../data_gpwild"
+
+# Other configuration options
+# ----------------------------------------------------------
+k_folds: 10   # Number of folds for cross validation
+verbose: true # Verbose option for INLA, for debugging

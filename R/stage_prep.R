@@ -19,7 +19,7 @@ stage_setup <- function(state, config)
   validate_config(config, state$specs)
 
   data_path <- config$data_path
-  state$pheno_file <- file.path(data_path, "dispdata_all_fraMathilde_20251024_fix_withFROH_new_order.csv")
+  state$pheno_file <- file.path(data_path, "dispersal_data.csv")
   state$orig_geno_files <- paste0(
     data_path, "/combined_200k_70k_helgeland_south_corrected_snpfiltered_2024-02-05",
     c(".map", ".ped", ".fam", ".bim", ".bed"))

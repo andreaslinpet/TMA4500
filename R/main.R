@@ -1,5 +1,13 @@
 # ======================================================
 # Main file running code as specified in config.yml
+#
+# The following files are needed in the folder at config$data_path
+# - combined_200k_70k_helgeland_south_corrected_snpfiltered_2024-02-05.bed
+# - combined_200k_70k_helgeland_south_corrected_snpfiltered_2024-02-05.bim
+# - combined_200k_70k_helgeland_south_corrected_snpfiltered_2024-02-05.fam
+# - combined_200k_70k_helgeland_south_corrected_snpfiltered_2024-02-05.map
+# - combined_200k_70k_helgeland_south_corrected_snpfiltered_2024-02-05.ped
+# - dispersal_data.csv
 # ======================================================
 
 suppressPackageStartupMessages({

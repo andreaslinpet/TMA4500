@@ -88,7 +88,6 @@ build_priors <- function(spec, state, config)
   V[["gxe"]] <- V[["gxe"]] / share_gxe
 
   # upper = coefficient * V is the 95th percentile of the PC prior on the variance
-  # (the GAM coefficient comes from config; BPCRR keeps 2 unless bpcrr_spec$upper is set)
   upper_coef <- if (spec$method == "gam") config$gam_spec$upper
   else config$bpcrr_spec$upper %||% 2
   upper <- V * upper_coef

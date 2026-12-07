@@ -196,7 +196,11 @@ fit_model <- function(m, splits, threads, evaluate, truth = NULL)
         fit
       }
     }),
-    error = function(e) conditionMessage(e))
+    error = function(e) {
+      cl <- conditionCall(e)
+      paste0(conditionMessage(e),
+             if (!is.null(cl)) paste0(" [in: ", deparse(cl)[1], "]") else "")
+    })
   list(out = out, seconds = as.numeric(difftime(Sys.time(), t0, units = "secs")))
 }
 
@@ -386,7 +390,8 @@ posterior_variances <- function(fit, d, comps, nsamples = 2000)
   if (length(draws_list) == 0) {
     return(data.frame(quantity = character(0), method = character(0),
                       post_mean = numeric(0), post_sd = numeric(0),
-                      q025 = numeric(0), q50 = numeric(0), q975 = numeric(0)))
+                      q025 = numeric(0), q50 = numeric(0), q975 = numeric(0),
+                      post_mode = numeric(0)))
   }
 
   draws <- do.call(cbind, draws_list)
@@ -408,9 +413,12 @@ marginal_variances <- function(fit, comps)
   do.call(rbind, lapply(comps, function(cmp) {
     marg <- fit$marginals.hyperpar[[paste0("Precision for id_", cmp)]]
     stopifnot("hyperparameter marginal not found" = !is.null(marg))
-    z <- INLA::inla.zmarginal(INLA::inla.tmarginal(function(x) 1 / x, marg), silent = TRUE)
+    tm <- INLA::inla.tmarginal(function(x) 1 / x, marg)
+    z  <- INLA::inla.zmarginal(tm, silent = TRUE)
+    # Same columns (and order) as posterior_variances(), so that rbind() works
     data.frame(quantity = paste0("sigma2_", cmp), method = "marginal",
                post_mean = z$mean, post_sd = z$sd, q025 = z$quant0.025,
-               q50 = z$quant0.5, q975 = z$quant0.975)
+               q50 = z$quant0.5, q975 = z$quant0.975,
+               post_mode = INLA::inla.mmarginal(tm))
   }))
 }

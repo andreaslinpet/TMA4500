@@ -1,18 +1,56 @@
 # ==========================================================
 # Configuration of genomic prediction pipeline
+#
+# All experiments
+# size: null
+# evaluate: true
+# bpcrr_spec:
+#   npcs: 500
+#   prior: "gamma"
+# gam_spec:
+#   upper: 2
+# sim:
+#   resid_var: 1
+#   prop_causal: 0.1
+#   prop_gxe: 0.5
+#
+# Experiment 1:
+# All models should be fitted with GAM not redundant
+# The seed, sim$shares, sim$binary should vary between runs
+# prior_heritability and prior_gxe_heritability should be 0.2 and 0.1
+# and sim$oracle should be false
+# sim$scenario should be "model"
+#
+# Experiment 2:
+# Use models$gam and models$gam_interact with GAM-ref (gam_spec$redundant false)
+# Vary the seed and sim$scenario (model, model_inverse and equal_variance)
+# sim$binary false and sim$shares: {add: 0.3333, gxe: 0.1667, env: 0}
+#
+# Experiment 3:
+# Repeat the same runs as in experiment 2, but with only models$gam_interact
+# and set gam_spec$redundant to true
+#
+# Real data:
+# For the real data fits with the GAM set mode to "inference" for variance estimation
+# Use prior_heritability: 0.2 and prior_gxe_heritability: 0.1
+# Set simulate to false
+# The model will have to be fit for the redundant GAM (vary gam_spec$redundant)
+# and for performance set mode to "traintest"
+# To change the reference environment of GAM-ref "dispersal_wrangle"" in "stage_prep.R"
+# must be edited, such that "outer" is the default.
 # ==========================================================
 
 # Main configuration options
 # ----------------------------------------------------------
 size: 500         # No. individuals included, "null" uses all
 seed: 2           # Seed for train-test split and simulations
-mode: "traintest" # "inference", "traintest" or "cv"
+mode: "inference" # "inference", "traintest" or "cv"
 evaluate: true    # Return evaluation or models
 models:           # Models to include in the run, fitted in parallel
-  bpcrr: 1
-  bpcrr_interact: 1
+  bpcrr: 0
+  bpcrr_interact: 0
   gam: 1
-  gam_interact: 0
+  gam_interact: 1
 
 # Prior heritability guesses
 # ----------------------------------------------------------
@@ -21,7 +59,7 @@ prior_gxe_heritability: 0.1 # \tilde{V}_{GxE} in thesis
 
 # BPCRR specifications
 # ----------------------------------------------------------
-bpccr_spec:
+bpcrr_spec:
   npcs: 150      # Number of PCs to use
   prior: "gamma" # "fixed", "gamma", "pc", "vague", see stage_fit.R
   upper: 2       # Only relevant if "pc" is used for prior
@@ -29,21 +67,21 @@ bpccr_spec:
 # GAM specifications
 # ----------------------------------------------------------
 gam_spec:
-  redundant: false # Whether to include GxE-term for all environments
+  redundant: false  # Whether to include GxE-term for all environments
   upper: 2         # Coefficient for 95th percentile of PC prior
 
 # Thread and parallel configuration
 # ----------------------------------------------------------
 threads: 8
 parallel:
-  workers: 4
-  threads_per_model: 2
+  workers: 2
+  threads_per_model: 4
 
 # Simulation specifications
 # ----------------------------------------------------------
-simulate: true # Skips simulation step if "false"
+simulate: true           # Skips simulation step if "false"
 sim:
-  scenario: "scale_only" # "model", "model_inverse", "equal_variance", "mean_shift", "scale_only"
+  scenario: "model" # "model", "model_inverse", "equal_variance", "mean_shift", "scale_only"
   binary: false
   resid_var: 1
   shares: {add: 0.2, gxe: 0.1, env: 0}

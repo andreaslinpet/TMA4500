@@ -39,4 +39,4 @@ The data is not available, but to run the code it must be in a folder with path 
 
 ## Reproducability
 
-The simulation experiments presented in the thesis can be reproduced by adjusting parameters in config.yml.
+The simulation experiments presented in the thesis can be reproduced by adjusting parameters in config.yml. The parameters to vary are listed in config.yml.

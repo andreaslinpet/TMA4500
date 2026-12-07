@@ -9,6 +9,7 @@ The GAM showed a good ability of recovering additive genetic effects and additiv
 
 ## Repository structure
 
+```text
 TMA4500/
 ├── README.md
 ├── .gitignore
@@ -23,7 +24,8 @@ TMA4500/
 │   ├── thesis_results.R
 │   └── utils.R
 └── config.yml
-   
+```
+
 The most important files are:
 - config.yml: Sets the configuration for the run including what models to fit, the number of birds and PCs, and so on.
 - main.R: Runs the code.

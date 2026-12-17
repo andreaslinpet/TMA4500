@@ -66,8 +66,8 @@ build_priors <- function(spec, state, config)
     resid_var <- vp$var_resid
   } else if (spec$family == "binomial") {
     h <- config$prior_heritability; hg <- config$prior_gxe_heritability
-    V <- c(main = h  / (1 - h)  * pi^2 / 3,
-           gxe  = hg / (1 - hg) * pi^2 / 3)
+    V <- c(main = h  / (1 - h - hg)  * pi^2 / 3,
+           gxe  = hg / (1 - h - hg) * pi^2 / 3)
     resid_var <- NA
   } else {
     var_y <- var(state$dispersal_data$y)

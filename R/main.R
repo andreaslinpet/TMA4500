@@ -31,6 +31,5 @@ source("R/stage_sim.R")
 source("R/utils.R")
 
 config <- read_yaml("config.yml")
-DATA_PATH <- config$data_path
 
 state <- run_pipeline(config)
